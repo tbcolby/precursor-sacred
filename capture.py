@@ -16,14 +16,16 @@ def run(ctl, outdir) -> int:
         if not ctl.try_screenshot(os.path.join(outdir, name)):
             failures += 1
 
-    shot("01_selector.png")
-    ctl.inject_line("")                 # Enter: Seed of Life
-    ctl.sleep(2.0)
+    ctl.sleep(3.0)
+    shot("01_compass.png")
+    ctl.inject_line("")                 # finish at once
+    ctl.sleep(1.0)
     shot("02_seed_of_life.png")
-    ctl.timed_key("Right", after=3.0)   # Flower of Life
-    shot("03_flower_of_life.png")
-    ctl.timed_key("Right", after=3.0)   # Metatron's Cube
-    shot("04_metatron.png")
-    ctl.timed_key("Up", after=3.0)      # bigger: clipped at the edge
-    shot("05_metatron_big.png")
+    for name in ("03_flower_of_life.png", "04_metatron.png", "05_sri_yantra.png"):
+        ctl.timed_key("Right", after=1.0)
+        ctl.inject_line("")
+        ctl.sleep(1.0)
+        shot(name)
+    ctl.timed_key("Up", after=1.0)      # the square with four gates
+    shot("06_gates.png")
     return failures

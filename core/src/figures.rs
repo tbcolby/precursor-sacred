@@ -1,22 +1,78 @@
-//! The ten figures as lines and circles in pixel coordinates.
+//! The ten figures as the strokes that draw them, in order, and the shapes that
+//! ink fills. Points are in 1/16 pixels.
 //!
-//! Every figure is built from `fixed::polar` (real sine and cosine) around a
-//! centre with a base radius `r`. The figure's box in units of `r` is known, so
-//! [`Figure::fit_radius`] can pick a size that fits the screen (the old fixed default of 120 put the Seed of
-//! Life at twice the screen width).
+//! Everything is built from `fixed::polar` (real sine and cosine) round a middle
+//! with a base radius `r`. [`Figure::drawing`] builds a figure once to measure it
+//! and then again at the size and place that fill the box.
 
-use precursor_appkit_core::fixed::{cos, isqrt, polar, sin, QUARTER, TURN};
+use precursor_appkit_core::fixed::{isqrt, polar, QUARTER, TURN};
 
+use crate::raster::SUB;
 use crate::spiral;
 
-/// A pixel point.
+/// A point in 1/16 pixels.
 pub type Pt = (i32, i32);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Prim {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stroke {
+    /// Along a ruler.
     Line(Pt, Pt),
-    /// Circle outline: centre and radius.
-    Circle(Pt, i32),
+    /// With the compass: middle, radius, where it starts, and how far round.
+    Arc(Pt, i32, i32, i32),
+    /// By hand.
+    Free(Vec<Pt>),
+}
+
+impl Stroke {
+    /// Points along the stroke, near enough to each other to look round.
+    pub fn points(&self) -> Vec<Pt> {
+        match self {
+            Stroke::Line(a, b) => vec![*a, *b],
+            Stroke::Arc(c, r, from, sweep) => {
+                let n = ((12 + isqrt((*r / SUB).max(1) as u64) as i32 * 8) * sweep.abs() / TURN).max(6);
+                (0..=n).map(|k| polar(*c, *r, from + sweep * k / n)).collect()
+            }
+            Stroke::Free(p) => p.clone(),
+        }
+    }
+}
+
+/// A figure ready to be drawn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Drawing {
+    pub strokes: Vec<Stroke>,
+    /// Closed shapes: ink is dark where an odd number of them lie on each other.
+    pub shapes: Vec<Vec<Pt>>,
+    /// Lines that stay visible in the ink.
+    pub lines: Vec<(Pt, Pt)>,
+}
+
+impl Drawing {
+    fn circle(&mut self, c: Pt, r: i32) {
+        let s = Stroke::Arc(c, r, UP, TURN);
+        let mut p = s.points();
+        p.pop();
+        self.shapes.push(p);
+        self.strokes.push(s);
+    }
+
+    fn line(&mut self, a: Pt, b: Pt) {
+        self.strokes.push(Stroke::Line(a, b));
+        self.lines.push((a, b));
+    }
+
+    /// A closed shape along the ruler.
+    fn polygon(&mut self, p: Vec<Pt>) {
+        (0..p.len()).for_each(|i| self.strokes.push(Stroke::Line(p[i], p[(i + 1) % p.len()])));
+        self.shapes.push(p);
+    }
+
+    /// Everything the strokes reach: (left, top, right, bottom).
+    pub fn bounds(&self) -> (i32, i32, i32, i32) {
+        self.strokes.iter().flat_map(Stroke::points).fold((i32::MAX, i32::MAX, i32::MIN, i32::MIN), |b, p| {
+            (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1))
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,7 +82,7 @@ pub enum Figure {
     MetatronsCube,
     SriYantra,
     VesicaPiscis,
-    TorusOfLife,
+    Torus,
     Hexagram,
     Pentagram,
     GoldenSpiral,
@@ -39,186 +95,192 @@ pub const ALL: [Figure; 10] = [
     Figure::MetatronsCube,
     Figure::SriYantra,
     Figure::VesicaPiscis,
-    Figure::TorusOfLife,
+    Figure::Torus,
     Figure::Hexagram,
     Figure::Pentagram,
     Figure::GoldenSpiral,
     Figure::Enneagram,
 ];
 
-/// Fibonacci squares used by the spiral.
-const SPIRAL_SQUARES: usize = 10;
-
-/// Angle of `k` out of `n` equal steps, rounded to nearest. (The toolkit's
-/// `step_angle` truncates, so step `k` and step `n - k` were not mirror images
-/// and the pentagram's level bar came out with a kink in the middle.)
-fn even_angle(k: i32, n: i32) -> i32 { (2 * k * TURN + n) / (2 * n) }
+/// Angle of `k` out of `n` equal steps, rounded to nearest, so that step `k` and
+/// step `n - k` are mirror images.
+fn even_angle(k: i32, n: i32) -> i32 { (2 * k * TURN + n).div_euclid(2 * n) }
 
 /// Up is angle 270 degrees on screen (y grows downward).
 const UP: i32 = 3 * QUARTER;
-const DOWN: i32 = QUARTER;
 
 impl Figure {
-    /// Name as shown; figures that are simplified say so.
-    pub fn label(self) -> &'static str {
+    /// How many there can be of what the figure is made of: fewest, usual, most.
+    pub fn range(self) -> (i32, i32, i32) {
         match self {
-            Figure::SeedOfLife => "Seed of Life",
-            Figure::FlowerOfLife => "Flower of Life",
-            Figure::MetatronsCube => "Metatron's Cube",
-            Figure::SriYantra => "Sri Yantra",
-            Figure::VesicaPiscis => "Vesica Piscis",
-            Figure::TorusOfLife => "Torus",
-            Figure::Hexagram => "Hexagram",
-            Figure::Pentagram => "Pentagram",
-            Figure::GoldenSpiral => "Golden Spiral",
-            Figure::Enneagram => "Enneagram {9/4}",
+            Figure::SeedOfLife => (3, 6, 12),
+            Figure::FlowerOfLife => (1, 2, 6),
+            Figure::MetatronsCube => (1, 2, 3),
+            Figure::SriYantra => (0, 2, 3),
+            Figure::VesicaPiscis => (2, 2, 7),
+            Figure::Torus => (5, 16, 48),
+            Figure::Hexagram => (3, 3, 9),
+            Figure::Pentagram => (1, 1, 5),
+            Figure::GoldenSpiral => (4, 10, 12),
+            Figure::Enneagram => (2, 4, 9),
         }
     }
 
-    /// One line on how the figure is built (and what is simplified).
-    pub fn note(self) -> &'static str {
+    /// The name as shown, which only the usual one has a right to.
+    pub fn name(self, n: i32) -> String {
+        let usual = n == self.range().1;
         match self {
-            Figure::SeedOfLife => "Seven circles of equal radius: one at the centre, six on its circumference.",
-            Figure::FlowerOfLife => "Nineteen circles on a hexagonal lattice with spacing equal to the radius.",
-            Figure::MetatronsCube => "Thirteen tangent circles (one, six, six) with all 78 lines between their centres.",
-            Figure::SriYantra => "Nine interlocking triangles in a circle: four point up, five point down. Set out on 48 parts of the diameter.",
-            Figure::VesicaPiscis => "Two circles, each centred on the other's circumference, and the chord between their crossings.",
-            Figure::TorusOfLife => "Sixteen equal circles spun about one point: a ring seen from above, with no hole left in the middle.",
-            Figure::Hexagram => "Two equilateral triangles inscribed in a circle.",
-            Figure::Pentagram => "A pentagon and its {5/2} star inscribed in a circle.",
-            Figure::GoldenSpiral => "Ten Fibonacci squares with a quarter circle in each, joined into a spiral.",
-            Figure::Enneagram => "The regular {9/4} star in a circle; not the Gurdjieff enneagram.",
+            Figure::SeedOfLife if usual => "Seed of Life".into(),
+            Figure::SeedOfLife => format!("Seed with {n} petals"),
+            Figure::FlowerOfLife if n == 1 => "A flower begins".into(),
+            Figure::FlowerOfLife => "Flower of Life".into(),
+            Figure::MetatronsCube if usual => "Metatron's Cube".into(),
+            Figure::MetatronsCube => "Every line there is".into(),
+            Figure::SriYantra => "Sri Yantra".into(),
+            Figure::VesicaPiscis if usual => "Vesica Piscis".into(),
+            Figure::VesicaPiscis => "A chain of circles".into(),
+            Figure::Torus => "Torus".into(),
+            Figure::Hexagram if usual => "Hexagram".into(),
+            Figure::Hexagram => format!("Star with {} points", 2 * n),
+            Figure::Pentagram if usual => "Pentagram".into(),
+            Figure::Pentagram => "Star in a star".into(),
+            Figure::GoldenSpiral => "Golden Spiral".into(),
+            Figure::Enneagram if usual => "Enneagram".into(),
+            Figure::Enneagram => format!("Star with {} points", 2 * n + 1),
         }
     }
 
-    /// Half the width and half the height of the figure, in thousandths of `r`.
-    fn half_box(self) -> (i32, i32) {
+    /// How it is made, or what is worth knowing about it.
+    pub fn note(self, n: i32) -> String {
         match self {
-            Figure::SeedOfLife => (2000, 1867),
-            Figure::FlowerOfLife => (3000, 2733),
-            Figure::MetatronsCube => (1250, 1117),
-            Figure::VesicaPiscis => (1500, 1000),
-            Figure::TorusOfLife => (2000, 2000),
-            // 55 x 89 units, and r is half the diagonal
-            Figure::GoldenSpiral => (526, 851),
-            Figure::SriYantra | Figure::Hexagram | Figure::Pentagram | Figure::Enneagram => (1000, 1000),
-        }
-    }
-
-    /// Radius that makes the whole figure fit a `w` x `h` area with a margin.
-    pub fn fit_radius(self, w: i32, h: i32) -> i32 {
-        let (bw, bh) = self.half_box();
-        ((w / 2 - 4) * 1000 / bw).min((h / 2 - 4) * 1000 / bh).max(8)
-    }
-
-    /// The figure's lines and circles around `c` at base radius `r`.
-    pub fn build(self, c: Pt, r: i32) -> Vec<Prim> {
-        match self {
-            Figure::SeedOfLife => seed_of_life(c, r),
-            Figure::FlowerOfLife => flower_of_life(c, r),
-            Figure::MetatronsCube => metatrons_cube(c, r),
-            Figure::SriYantra => sri_yantra(c, r),
-            Figure::VesicaPiscis => vesica_piscis(c, r),
-            Figure::TorusOfLife => {
-                (0..TORUS_CIRCLES).map(|k| Prim::Circle(polar(c, r, even_angle(k, TORUS_CIRCLES)), r)).collect()
+            Figure::SeedOfLife if n == 6 => {
+                "One circle, and six on its edge. The compass is never opened or closed: six steps go round exactly.".into()
             }
+            Figure::SeedOfLife => format!("One circle, and {n} of the same size on its edge, evenly spread. All of them meet in the middle."),
+            Figure::FlowerOfLife => {
+                format!("{} circles of one size. Each new one starts where two others cross.", 3 * n * (n + 1) + 1)
+            }
+            Figure::MetatronsCube => {
+                let c = 6 * n + 1;
+                format!("{c} circles that just touch, and all {} lines between their middles.", c * (c - 1) / 2)
+            }
+            Figure::SriYantra => {
+                let round = ["", " Eight petals round them.", " Eight petals and sixteen round them.", " Petals round them, and a square with four gates."];
+                format!("Nine triangles, four up and five down, woven into 43 small ones.{}", round[n as usize])
+            }
+            Figure::VesicaPiscis if n == 2 => "Two circles, each through the middle of the other. The line between the crossings is √3 long if the circles are 1.".into(),
+            Figure::VesicaPiscis => format!("{n} circles in a row, each through the middle of the next."),
+            Figure::Torus => format!("{n} equal circles through one point: a ring seen from above, with no hole left."),
+            Figure::Hexagram if n == 3 => "Two triangles in a circle, one up and one down.".into(),
+            Figure::Hexagram => format!("{} points on a circle, and lines that always go to the point {} further on.", 2 * n, n - 1),
+            Figure::Pentagram if n == 1 => "Every line cuts the others in the golden ratio, 1 to 1.618.".into(),
+            Figure::Pentagram => format!("A star leaves a small pentagon in its middle, and there is room for a star in that. {n} deep here; it never ends."),
+            Figure::GoldenSpiral => {
+                format!("{n} squares, each as long as the last two together, with a quarter circle in each.")
+            }
+            Figure::Enneagram => format!("{} points on a circle and one line that never lifts, always to the point {n} further on.", 2 * n + 1),
+        }
+    }
+
+    /// The figure round `c` with base radius `r`.
+    fn build(self, n: i32, c: Pt, r: i32) -> Drawing {
+        let mut d = Drawing::default();
+        match self {
+            Figure::SeedOfLife => {
+                d.circle(c, r);
+                (0..n).for_each(|k| d.circle(polar(c, r, UP + even_angle(k, n)), r));
+            }
+            Figure::FlowerOfLife => flower_centres(c, r, n).into_iter().for_each(|p| d.circle(p, r)),
+            Figure::MetatronsCube => {
+                let p = metatron_centres(c, r, n);
+                p.iter().for_each(|&p| d.circle(p, r / 2));
+                for i in 0..p.len() {
+                    (i + 1..p.len()).for_each(|j| d.line(p[i], p[j]));
+                }
+            }
+            Figure::SriYantra => sri_yantra(n, c, r, &mut d),
+            Figure::VesicaPiscis => {
+                let x = |k: i32| c.0 + (2 * k - (n - 1)) * r / 2;
+                (0..n).for_each(|k| d.circle((x(k), c.1), r));
+                let h = isqrt(3 * (r as u64).pow(2)) as i32 / 2;
+                for k in 0..n - 1 {
+                    let mid = (x(k) + x(k + 1)) / 2;
+                    d.line((mid, c.1 - h), (mid, c.1 + h));
+                }
+            }
+            Figure::Torus => (0..n).for_each(|k| d.circle(polar(c, r, UP + even_angle(k, n)), r)),
             Figure::Hexagram => {
-                let mut v = vec![Prim::Circle(c, r)];
-                v.extend(polygon(c, r, 3, UP));
-                v.extend(polygon(c, r, 3, DOWN));
-                v
+                d.circle(c, r);
+                star(c, r, 2 * n, n - 1, UP).into_iter().for_each(|p| d.polygon(p));
             }
             Figure::Pentagram => {
-                let mut v = vec![Prim::Circle(c, r)];
-                v.extend(polygon(c, r, 5, UP));
-                v.extend(star_polygon(c, r, 5, 2, UP));
-                v
+                d.circle(c, r);
+                d.polygon(ngon(c, r, 5, UP));
+                let (mut r, mut up) = (r, UP);
+                for _ in 0..n {
+                    star(c, r, 5, 2, up).into_iter().for_each(|p| d.polygon(p));
+                    // The pentagon in the middle is smaller by the golden ratio twice.
+                    (r, up) = (((r as i64 * 25033) >> 16) as i32, up + TURN / 2);
+                }
             }
-            Figure::GoldenSpiral => golden_spiral(c, r),
+            Figure::GoldenSpiral => golden_spiral(n as usize, c, r, &mut d),
             Figure::Enneagram => {
-                let mut v = vec![Prim::Circle(c, r)];
-                v.extend(polygon(c, r, 9, UP));
-                v.extend(star_polygon(c, r, 9, 4, UP));
-                v
+                d.circle(c, r);
+                star(c, r, 2 * n + 1, n, UP).into_iter().for_each(|p| d.polygon(p));
             }
         }
+        d
+    }
+
+    /// The figure as large as it fits into `w` by `h` pixels.
+    pub fn drawing(self, n: i32, w: i32, h: i32) -> Drawing {
+        const REF: i32 = 4096;
+        let b = self.build(n, (0, 0), REF).bounds();
+        let (bw, bh) = ((b.2 - b.0) as i64, (b.3 - b.1) as i64);
+        let (w1, h1) = (((w - 12) * SUB) as i64, ((h - 12) * SUB) as i64);
+        let (num, den) = if w1 * bh < h1 * bw { (w1, bw) } else { (h1, bh) };
+        let scale = |v: i32| (v as i64 * num / den) as i32;
+        // The middle of a dot, so that left and right are mirror images.
+        let c = (w * SUB / 2 - scale((b.0 + b.2) / 2), h * SUB / 2 - scale((b.1 + b.3) / 2));
+        self.build(n, c, scale(REF))
     }
 }
 
-/// Circles in the torus.
-pub const TORUS_CIRCLES: i32 = 16;
+/// Corners of a shape with `n` equal sides in a circle, the first at `start`.
+fn ngon(c: Pt, r: i32, n: i32, start: i32) -> Vec<Pt> { (0..n).map(|k| polar(c, r, start + even_angle(k, n))).collect() }
 
-/// Regular `n`-gon inscribed in radius `r`, first vertex at `start`.
-pub fn polygon_points(c: Pt, r: i32, n: i32, start: i32) -> Vec<Pt> {
-    (0..n).map(|k| polar(c, r, start + even_angle(k, n))).collect()
+/// The same corners in the order that draws a star: always `step` further. Some
+/// stars are one line, others are made of two or more that are the same.
+fn star(c: Pt, r: i32, n: i32, step: i32, start: i32) -> Vec<Vec<Pt>> {
+    let p = ngon(c, r, n, start);
+    let (mut parts, mut b) = (n, step);
+    while b != 0 {
+        (parts, b) = (b, parts % b);
+    }
+    (0..parts).map(|from| (0..n / parts).map(|k| p[((from + k * step) % n) as usize]).collect()).collect()
 }
 
-fn polygon(c: Pt, r: i32, n: i32, start: i32) -> Vec<Prim> {
-    let p = polygon_points(c, r, n, start);
-    (0..p.len()).map(|i| Prim::Line(p[i], p[(i + 1) % p.len()])).collect()
-}
-
-/// Star polygon {n/k}: every k-th vertex joined.
-fn star_polygon(c: Pt, r: i32, n: i32, k: i32, start: i32) -> Vec<Prim> {
-    let p = polygon_points(c, r, n, start);
-    (0..p.len()).map(|i| Prim::Line(p[i], p[(i + k as usize) % p.len()])).collect()
-}
-
-/// Centres of the Seed of Life: the middle and six at distance `r`.
-pub fn seed_centers(c: Pt, r: i32) -> Vec<Pt> {
-    let mut v = vec![c];
-    v.extend((0..6).map(|i| polar(c, r, even_angle(i, 6))));
-    v
-}
-
-fn seed_of_life(c: Pt, r: i32) -> Vec<Prim> { seed_centers(c, r).into_iter().map(|p| Prim::Circle(p, r)).collect() }
-
-/// Centres of the Flower of Life: hexagonal lattice, spacing `r`, two rings.
-pub fn flower_centers(c: Pt, r: i32) -> Vec<Pt> {
-    let mut v = seed_centers(c, r);
-    // six at 2r (on the lattice axes), six at r * sqrt(3) (between them)
-    v.extend((0..6).map(|i| polar(c, 2 * r, even_angle(i, 6))));
-    let r3 = isqrt(3 * (r as u64) * (r as u64)) as i32;
-    v.extend((0..6).map(|i| polar(c, r3, even_angle(2 * i + 1, 12))));
-    v
-}
-
-fn flower_of_life(c: Pt, r: i32) -> Vec<Prim> { flower_centers(c, r).into_iter().map(|p| Prim::Circle(p, r)).collect() }
-
-/// Metatron's cube: circle radius `r / 4` so neighbours are tangent; centres
-/// at 0, `r / 2` (six) and `r` (six).
-pub fn metatron_centers(c: Pt, r: i32) -> Vec<Pt> {
-    let mut v = vec![c];
-    v.extend((0..6).map(|i| polar(c, r / 2, even_angle(i, 6))));
-    v.extend((0..6).map(|i| polar(c, r, even_angle(i, 6))));
-    v
-}
-
-fn metatrons_cube(c: Pt, r: i32) -> Vec<Prim> {
-    let centers = metatron_centers(c, r);
-    let mut v: Vec<Prim> = centers.iter().map(|&p| Prim::Circle(p, r / 4)).collect();
-    for i in 0..centers.len() {
-        for j in i + 1..centers.len() {
-            v.push(Prim::Line(centers[i], centers[j]));
+/// Middles of the circles of the flower: rings of a lattice of triangles, each
+/// ring gone round once.
+fn flower_centres(c: Pt, r: i32, rings: i32) -> Vec<Pt> {
+    let axis: Vec<Pt> = (0..6).map(|k| polar((0, 0), r, UP + even_angle(k, 6))).collect();
+    let mut out = vec![c];
+    for ring in 1..=rings {
+        for side in 0..6 {
+            let (a, b) = (axis[side], axis[(side + 2) % 6]);
+            out.extend((0..ring).map(|k| (c.0 + a.0 * ring + b.0 * k, c.1 + a.1 * ring + b.1 * k)));
         }
     }
-    v
+    out
 }
 
-fn sri_yantra(c: Pt, r: i32) -> Vec<Prim> {
-    let mut v = vec![Prim::Circle(c, r)];
-    // pixels for `n` of the 48 parts of the diameter
-    let part = |n: i32| (2 * r * n + 24) / 48;
-    for (base, cut, apex) in YANTRA {
-        let up = base - 24;
-        // half the chord at the base line, less the part rubbed out at each end
-        let half = isqrt((r as u64 * r as u64) - (r as u64 * up.unsigned_abs() as u64 / 24).pow(2)) as i32 - r * cut / 24;
-        let (y, tip) = (c.1 - r + part(base), (c.0, c.1 - r + part(apex)));
-        let (a, b) = ((c.0 - half, y), (c.0 + half, y));
-        v.extend([Prim::Line(a, b), Prim::Line(a, tip), Prim::Line(tip, b)]);
+/// Middles of the circles of Metatron's cube: one, and six in every ring.
+fn metatron_centres(c: Pt, r: i32, rings: i32) -> Vec<Pt> {
+    let mut out = vec![c];
+    for ring in 1..=rings {
+        out.extend((0..6).map(|k| polar(c, ring * r, UP + even_angle(k, 6))));
     }
-    v.push(Prim::Circle(c, (r / 60).max(1)));
-    v
+    out
 }
 
 /// The Sri Yantra's nine triangles as `(base line, rubbed out, apex)`, in 48ths
@@ -237,272 +299,235 @@ const YANTRA: [(i32, i32, i32); 9] = [
     (42, 3, 17),
 ];
 
-/// Chord half-length of the vesica: `r * sqrt(3) / 2`.
-pub fn vesica_half_height(r: i32) -> i32 { (isqrt(3 * (r as u64) * (r as u64)) / 2) as i32 }
-
-fn vesica_piscis(c: Pt, r: i32) -> Vec<Prim> {
-    let h = vesica_half_height(r);
-    vec![
-        Prim::Circle((c.0 - r / 2, c.1), r),
-        Prim::Circle((c.0 + r / 2, c.1), r),
-        Prim::Line((c.0, c.1 - h), (c.0, c.1 + h)),
-    ]
+/// `outside`: 0 the triangles alone, then 8 petals, 16 petals, and the gates.
+fn sri_yantra(outside: i32, c: Pt, r: i32, d: &mut Drawing) {
+    d.circle(c, r);
+    for (base, cut, apex) in YANTRA {
+        let up = base - 24;
+        // Half the chord at the base line, less the part rubbed out at each end.
+        let chord = isqrt((r as u64).pow(2) - (r as u64 * up.unsigned_abs() as u64 / 24).pow(2)) as i32;
+        let half = chord - r * cut / 24;
+        let y = |n: i32| c.1 - r + r * n / 24;
+        d.polygon(vec![(c.0 - half, y(base)), (c.0 + half, y(base)), (c.0, y(apex))]);
+    }
+    d.circle(c, (r / 40).max(SUB));
+    let part = |percent: i32| r * percent / 100;
+    if outside >= 1 {
+        petals(8, c, part(103), part(142), d);
+        d.circle(c, part(146));
+    }
+    if outside >= 2 {
+        petals(16, c, part(149), part(181), d);
+        d.circle(c, part(185));
+    }
+    if outside >= 3 {
+        // One side of the square with its gate; the others are the same, turned.
+        let side = [(-190, -190), (-32, -190), (-32, -200), (-52, -200), (-52, -211), (52, -211), (52, -200), (32, -200), (32, -190)];
+        let mut p = Vec::new();
+        for turn in 0..4 {
+            p.extend(side.iter().map(|&(x, y)| {
+                let (x, y) = [(x, y), (-y, x), (-x, -y), (y, -x)][turn];
+                (c.0 + part(x), c.1 + part(y))
+            }));
+        }
+        d.polygon(p);
+    }
 }
 
-/// Segments per quarter-circle arc of the spiral (8 showed corners when enlarged).
-const ARC_SEGMENTS: i32 = 24;
+/// `n` pointed petals between two circles.
+fn petals(n: i32, c: Pt, inner: i32, outer: i32, d: &mut Drawing) {
+    /// How far out and how far to the side, in 64ths, from the foot to the tip.
+    const EDGE: [(i32, i32); 9] = [(0, 20), (7, 27), (16, 31), (26, 30), (35, 25), (43, 17), (50, 10), (57, 4), (64, 0)];
+    for k in 0..n {
+        let mid = UP + even_angle(k, n);
+        let at = |&(out, side): &(i32, i32), s: i32| polar(c, inner + (outer - inner) * out / 64, mid + s * side * TURN / n / 64);
+        let mut p: Vec<Pt> = EDGE.iter().map(|e| at(e, -1)).collect();
+        p.extend(EDGE.iter().rev().skip(1).map(|e| at(e, 1)));
+        d.strokes.push(Stroke::Free(p.clone()));
+        // Along the inner circle back to the start, not straight across.
+        p.extend((-4..=4).rev().map(|j| polar(c, inner, mid + j * 5 * TURN / n / 64)));
+        d.shapes.push(p);
+    }
+}
 
-fn golden_spiral(c: Pt, r: i32) -> Vec<Prim> {
-    let (squares, arcs) = spiral::layout(SPIRAL_SQUARES);
+fn golden_spiral(n: usize, c: Pt, r: i32, d: &mut Drawing) {
+    let (squares, arcs) = spiral::layout(n);
     let (x0, y0, x1, y1) = spiral::bounds(&squares);
-    // pixels per unit, 16.16, so the half diagonal of the box is about r
-    let (w, h) = ((x1 - x0) as u64, (y1 - y0) as u64);
-    let half_diag_units = isqrt(w * w + h * h) as i64 / 2 + 1;
-    let u = (r as i64) * 65536 / half_diag_units;
-    let to_px = |xq: i64, yq: i64| -> Pt {
-        // xq, yq are unit coordinates in 16.16
-        let px = ((2 * xq - (x0 + x1) * 65536) * u) >> 33;
-        let py = ((2 * yq - (y0 + y1) * 65536) * u) >> 33;
-        // a quarter turn: the long side goes down the (upright) screen
-        (c.0 + py as i32, c.1 + px as i32)
+    let long = (x1 - x0).max(y1 - y0);
+    // The long side goes down the (upright) screen.
+    let turned = x1 - x0 > y1 - y0;
+    let to = |(x, y): (i64, i64)| -> Pt {
+        let at = |v: i64, a: i64, b: i64| ((2 * v - a - b) * r as i64 / long) as i32;
+        let (x, y) = (at(x, x0, x1), at(y, y0, y1));
+        if turned { (c.0 + y, c.1 + x) } else { (c.0 + x, c.1 + y) }
     };
-    let mut v = Vec::new();
-    for q in &squares {
-        let (a, b) = (to_px(q.x << 16, q.y << 16), to_px((q.x + q.s) << 16, (q.y + q.s) << 16));
-        v.push(Prim::Line(a, (b.0, a.1)));
-        v.push(Prim::Line((b.0, a.1), b));
-        v.push(Prim::Line(b, (a.0, b.1)));
-        v.push(Prim::Line((a.0, b.1), a));
-    }
-    for arc in &arcs {
-        // point(phi) = centre + v0 cos(phi) + v1 sin(phi), v0 = start - centre, v1 = end - centre
-        let v0 = (arc.start.0 - arc.center.0, arc.start.1 - arc.center.1);
-        let v1 = (arc.end.0 - arc.center.0, arc.end.1 - arc.center.1);
-        let pt = |j: i32| {
-            let a = j * QUARTER / ARC_SEGMENTS;
-            let (cs, sn) = (cos(a) as i64, sin(a) as i64);
-            let xq = (arc.center.0 << 16) + v0.0 * cs + v1.0 * sn;
-            let yq = (arc.center.1 << 16) + v0.1 * cs + v1.1 * sn;
-            to_px(xq, yq)
+    for (q, a) in squares.iter().zip(&arcs) {
+        let k = [(q.x, q.y), (q.x + q.s, q.y), (q.x + q.s, q.y + q.s), (q.x, q.y + q.s)].map(to);
+        (0..4).for_each(|i| d.line(k[i], k[(i + 1) % 4]));
+        // The quarter circle, by the angles of its ends as they are on the screen.
+        let (m, from, end) = (to(a.center), to(a.start), to(a.end));
+        let angle = |p: Pt| match ((p.0 - m.0).signum(), (p.1 - m.1).signum()) {
+            (1, 0) => 0,
+            (0, 1) => QUARTER,
+            (-1, 0) => 2 * QUARTER,
+            _ => 3 * QUARTER,
         };
-        for j in 0..ARC_SEGMENTS {
-            v.push(Prim::Line(pt(j), pt(j + 1)));
-        }
+        let sweep = if (angle(end) - angle(from)).rem_euclid(TURN) == QUARTER { QUARTER } else { -QUARTER };
+        let arc = Stroke::Arc(m, (2 * a.s * r as i64 / long) as i32, angle(from), sweep);
+        let mut slice = arc.points();
+        slice.push(m);
+        d.shapes.push(slice);
+        d.strokes.push(arc);
     }
-    v
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const C: Pt = (168, 220);
+    fn every() -> impl Iterator<Item = (Figure, i32)> { ALL.into_iter().flat_map(|f| (f.range().0..=f.range().2).map(move |n| (f, n))) }
 
     fn d(p: Pt, q: Pt) -> f64 { (((p.0 - q.0).pow(2) + (p.1 - q.1).pow(2)) as f64).sqrt() }
 
-    fn has(pts: &[Pt], want: (f64, f64), tol: f64) -> bool {
-        pts.iter().any(|p| (p.0 as f64 - want.0).abs() <= tol && (p.1 as f64 - want.1).abs() <= tol)
-    }
-
-    fn circles(v: &[Prim]) -> Vec<(Pt, i32)> {
-        v.iter().filter_map(|p| if let Prim::Circle(c, r) = *p { Some((c, r)) } else { None }).collect()
-    }
-
-    fn lines(v: &[Prim]) -> Vec<(Pt, Pt)> {
-        v.iter().filter_map(|p| if let Prim::Line(a, b) = *p { Some((a, b)) } else { None }).collect()
-    }
-
-    /// Audit: three of the seven Seed of Life centres sat on the centre.
-    #[test]
-    fn seed_of_life_has_the_seven_exact_centres() {
-        let r = 100;
-        let pts = seed_centers(C, r);
-        assert_eq!(pts.len(), 7);
-        let mut want = vec![(168.0, 220.0)];
-        for k in 0..6 {
-            let a = (k as f64 * 60.0).to_radians();
-            want.push((168.0 + 100.0 * a.cos(), 220.0 + 100.0 * a.sin()));
-        }
-        for w in &want {
-            assert!(has(&pts, *w, 1.0), "missing centre {w:?} in {pts:?}");
-        }
-        let mut uniq = pts.clone();
-        uniq.sort_unstable();
-        uniq.dedup();
-        assert_eq!(uniq.len(), 7, "{pts:?}");
-        // every outer circle passes through the middle one's centre
-        for &p in &pts[1..] {
-            assert!((d(p, C) - r as f64).abs() <= 1.0);
-        }
-        assert_eq!(circles(&Figure::SeedOfLife.build(C, r)).len(), 7);
-    }
-
-    #[test]
-    fn flower_of_life_centres_are_the_hex_lattice_within_two_steps() {
-        let r = 60.0;
-        let pts = flower_centers(C, 60);
-        assert_eq!(pts.len(), 19);
-        let mut n = 0;
-        for i in -2i32..=2 {
-            for j in -2i32..=2 {
-                if i.abs().max(j.abs()).max((i + j).abs()) <= 2 {
-                    n += 1;
-                    let want = (168.0 + r * (i as f64 + j as f64 / 2.0), 220.0 + r * j as f64 * 3f64.sqrt() / 2.0);
-                    assert!(has(&pts, want, 1.5), "lattice point ({i},{j}) = {want:?} missing from {pts:?}");
-                }
-            }
-        }
-        assert_eq!(n, 19);
-        let mut uniq = pts.clone();
-        uniq.sort_unstable();
-        uniq.dedup();
-        assert_eq!(uniq.len(), 19);
-    }
-
-    /// Audit: circles of r/3 with ring radii r/2 and r overlapped; tangent needs r/4.
-    #[test]
-    fn metatron_circles_are_tangent_and_all_78_lines_are_present() {
-        let r = 120;
-        let fig = Figure::MetatronsCube.build(C, r);
-        let cs = circles(&fig);
-        assert_eq!(cs.len(), 13);
-        assert!(cs.iter().all(|c| c.1 == r / 4));
-        let pts = metatron_centers(C, r);
-        let tangent = 2.0 * (r / 4) as f64;
-        for &p in &pts[1..7] {
-            assert!((d(p, C) - tangent).abs() <= 1.0, "inner ring not tangent to the middle");
-        }
-        for k in 0..6 {
-            assert!((d(pts[7 + k], pts[1 + k]) - tangent).abs() <= 1.0, "outer not tangent to inner");
-        }
-        assert_eq!(lines(&fig).len(), 78);
-    }
-
-    #[test]
-    fn vesica_circles_pass_through_each_others_centres() {
-        let r = 100;
-        let fig = Figure::VesicaPiscis.build(C, r);
-        let cs = circles(&fig);
-        assert_eq!(cs.len(), 2);
-        assert!((d(cs[0].0, cs[1].0) - r as f64).abs() <= 1.0);
-        let (a, b) = lines(&fig)[0];
-        for end in [a, b] {
-            for (cc, rr) in &cs {
-                assert!((d(end, *cc) - *rr as f64).abs() <= 1.5, "{end:?} not on circle {cc:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn polygons_and_stars_sit_on_their_circle() {
-        for (fig, n) in [(Figure::Hexagram, 6), (Figure::Pentagram, 10), (Figure::Enneagram, 18)] {
-            let r = 90;
-            let v = fig.build(C, r);
-            assert_eq!(lines(&v).len(), n, "{fig:?}");
-            for (a, b) in lines(&v) {
-                assert!((d(a, C) - r as f64).abs() <= 1.0 && (d(b, C) - r as f64).abs() <= 1.0, "{fig:?}");
-            }
-        }
-        // the top vertex of the pentagram is straight up
-        let top = polygon_points(C, 90, 5, UP)[0];
-        assert_eq!(top, (168, 130));
-    }
-
-    /// Audit: the golden spiral overlapped and was a few pixels at small radii.
-    #[test]
-    fn golden_spiral_arcs_are_continuous_and_have_size_at_every_radius() {
-        for r in [20, 40, 100, 200] {
-            let v = Figure::GoldenSpiral.build(C, r);
-            let ls = lines(&v);
-            assert_eq!(ls.len(), SPIRAL_SQUARES * 4 + SPIRAL_SQUARES * ARC_SEGMENTS as usize);
-            let arcs = &ls[SPIRAL_SQUARES * 4..];
-            // consecutive arc segments chain end to start (also across arcs)
-            for w in arcs.windows(2) {
-                assert_eq!(w[0].1, w[1].0, "r={r}: spiral has a gap");
-            }
-            let (minx, maxx) = (ls.iter().map(|l| l.0 .0.min(l.1 .0)).min().unwrap(), ls.iter().map(|l| l.0 .0.max(l.1 .0)).max().unwrap());
-            let (miny, maxy) = (ls.iter().map(|l| l.0 .1.min(l.1 .1)).min().unwrap(), ls.iter().map(|l| l.0 .1.max(l.1 .1)).max().unwrap());
-            let span = (maxx - minx).max(maxy - miny);
-            assert!(span as f64 >= r as f64 * 1.4 && span <= 2 * r + 4, "r={r}: span {span}");
-        }
-    }
-
-    /// (min x, min y, max x, max y) of what is drawn.
-    fn bbox(v: &[Prim]) -> (i32, i32, i32, i32) {
-        let mut b = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-        let mut add = |x0: i32, y0: i32, x1: i32, y1: i32| b = (b.0.min(x0), b.1.min(y0), b.2.max(x1), b.3.max(y1));
-        for p in v {
-            match *p {
-                Prim::Line(p, q) => add(p.0.min(q.0), p.1.min(q.1), p.0.max(q.0), p.1.max(q.1)),
-                Prim::Circle(c, r) => add(c.0 - r, c.1 - r, c.0 + r, c.1 + r),
-            }
-        }
-        b
+    fn circles(v: &Drawing) -> Vec<(Pt, i32)> {
+        v.strokes.iter().filter_map(|p| if let Stroke::Arc(c, r, _, TURN) = *p { Some((c, r)) } else { None }).collect()
     }
 
     #[test]
     fn every_figure_fits_fills_and_is_centred() {
-        for (w, h) in [(336, 440), (336, 410), (200, 180), (300, 160)] {
-            for fig in ALL {
-                let (x0, y0, x1, y1) = bbox(&fig.build((w / 2, h / 2), fig.fit_radius(w, h)));
-                assert!(x0 >= 0 && y0 >= 0 && x1 < w && y1 < h, "{fig:?} {w}x{h}: {:?}", (x0, y0, x1, y1));
-                assert!((x1 - x0) * 100 >= w * 84 || (y1 - y0) * 100 >= h * 84, "{fig:?} {w}x{h} is small");
-                assert!((x0 + x1 - w).abs() <= 3, "{fig:?} off centre across: {x0}..{x1} of {w}");
-                assert!((y0 + y1 - h).abs() <= 3 || fig == Figure::Enneagram || fig == Figure::Pentagram, "{fig:?} off centre down");
-            }
-        }
-    }
-
-    /// The pentagram's level bar was one pixel lower on the left than the right.
-    #[test]
-    fn figures_are_mirror_images_left_to_right() {
-        for fig in ALL.into_iter().filter(|f| *f != Figure::GoldenSpiral) {
-            for r in 20..200 {
-                let v = fig.build((0, 0), r);
-                let norm = |p: &Prim, m: i32| match *p {
-                    Prim::Line(a, b) => {
-                        let (a, b) = ((a.0 * m, a.1), (b.0 * m, b.1));
-                        (a.min(b), a.max(b), 0)
-                    }
-                    Prim::Circle(c, r) => ((c.0 * m, c.1), (0, 0), r),
-                };
-                let (mut l, mut rr): (Vec<_>, Vec<_>) = (v.iter().map(|p| norm(p, 1)).collect(), v.iter().map(|p| norm(p, -1)).collect());
-                l.sort_unstable();
-                rr.sort_unstable();
-                assert_eq!(l, rr, "{fig:?} r={r}");
+        for (w, h) in [(336, 411), (200, 180)] {
+            for (f, n) in every() {
+                let b = f.drawing(n, w, h).bounds();
+                assert!(b.0 >= 0 && b.1 >= 0 && b.2 <= w * SUB && b.3 <= h * SUB, "{f:?} {n}: {b:?}");
+                assert!(b.2 - b.0 >= (w - 15) * SUB || b.3 - b.1 >= (h - 15) * SUB, "{f:?} {n} is small: {b:?}");
+                assert!((b.0 + b.2 - w * SUB).abs() <= 20 && (b.1 + b.3 - h * SUB).abs() <= 20, "{f:?} {n} is off centre: {b:?}");
             }
         }
     }
 
     #[test]
-    fn sri_yantra_has_four_triangles_up_five_down_inside_the_circle() {
-        let r = 160;
-        let v = Figure::SriYantra.build(C, r);
-        let ls = lines(&v);
-        assert_eq!(ls.len(), 27);
-        let (mut up, mut down) = (0, 0);
-        for t in ls.chunks(3) {
-            let (base, tip) = (t[0].0 .1, t[1].1 .1);
-            assert_eq!(t[0].0 .1, t[0].1 .1, "base is level");
-            if tip < base { up += 1 } else { down += 1 }
-            for l in t {
-                assert!(d(l.0, C) <= r as f64 + 1.5 && d(l.1, C) <= r as f64 + 1.5, "{l:?} leaves the circle");
+    fn left_and_right_are_mirror_images() {
+        for (f, n) in every().filter(|(f, _)| *f != Figure::GoldenSpiral) {
+            let v = f.build(n, (0, 0), 2400);
+            let pts: Vec<Pt> = v.shapes.iter().flatten().copied().collect();
+            for p in &pts {
+                assert!(pts.iter().any(|q| (q.0 + p.0).abs() <= 20 && (q.1 - p.1).abs() <= 20), "{f:?} {n}: {p:?} has no other side");
             }
         }
-        assert_eq!((up, down), (4, 5));
-        // two triangles touch the circle with all three corners
-        let touching = ls.chunks(3).filter(|t| [t[0].0, t[0].1, t[1].1].iter().all(|p| (d(*p, C) - r as f64).abs() <= 1.5)).count();
-        assert_eq!(touching, 2);
+    }
+
+    /// Audit: three of the seven Seed of Life centres sat on the centre.
+    #[test]
+    fn seed_circles_pass_through_the_middle() {
+        for n in 3..=12 {
+            let cs = circles(&Figure::SeedOfLife.build(n, (0, 0), 1600));
+            assert_eq!(cs.len(), n as usize + 1);
+            for (i, a) in cs.iter().enumerate().skip(1) {
+                assert!((d(a.0, (0, 0)) - 1600.0).abs() <= 2.0 && a.1 == 1600);
+                assert!(cs[i + 1..].iter().all(|b| d(a.0, b.0) > 400.0));
+            }
+        }
     }
 
     #[test]
-    fn torus_circles_all_pass_through_the_middle() {
-        let v = Figure::TorusOfLife.build(C, 80);
-        let cs = circles(&v);
-        assert_eq!(cs.len(), TORUS_CIRCLES as usize);
-        assert!(cs.iter().all(|(c, r)| (d(*c, C) - *r as f64).abs() <= 1.0));
+    fn flower_centres_are_a_lattice() {
+        for rings in 1..=6 {
+            let p = flower_centres((0, 0), 1000, rings);
+            assert_eq!(p.len() as i32, 3 * rings * (rings + 1) + 1);
+            for (i, a) in p.iter().enumerate() {
+                let near = p.iter().enumerate().filter(|&(j, b)| j != i && (d(*a, *b) - 1000.0).abs() < 20.0).count();
+                assert!((3..=6).contains(&near), "{rings}: {near} neighbours");
+                assert!(p.iter().enumerate().all(|(j, b)| j == i || d(*a, *b) > 980.0));
+            }
+        }
+    }
+
+    /// Audit: the circles overlapped; they must touch.
+    #[test]
+    fn metatron_circles_touch_and_every_line_is_there() {
+        for (n, lines) in [(1, 21), (2, 78), (3, 171)] {
+            let v = Figure::MetatronsCube.build(n, (0, 0), 1200);
+            let cs = circles(&v);
+            assert_eq!((cs.len() as i32, v.lines.len()), (6 * n + 1, lines));
+            for k in 0..6 {
+                assert!((d(cs[1 + k].0, cs[0].0) - (2 * cs[0].1) as f64).abs() <= 3.0);
+            }
+        }
     }
 
     #[test]
-    fn notes_are_written() { assert!(ALL.iter().all(|f| !f.note().is_empty())); }
+    fn vesica_circles_pass_through_each_others_middles() {
+        for n in 2..=7 {
+            let v = Figure::VesicaPiscis.build(n, (0, 0), 1600);
+            let cs = circles(&v);
+            assert!(cs.windows(2).all(|w| (d(w[0].0, w[1].0) - 1600.0).abs() <= 1.0));
+            for (k, (a, b)) in v.lines.iter().enumerate() {
+                assert!([a, b].iter().all(|&&p| (d(p, cs[k].0) - 1600.0).abs() <= 3.0 && (d(p, cs[k + 1].0) - 1600.0).abs() <= 3.0));
+            }
+        }
+    }
+
+    #[test]
+    fn stars_go_through_every_point_once() {
+        for m in 5..=19 {
+            let parts = star((0, 0), 1600, m, (m - 1) / 2, UP);
+            assert_eq!(parts.len(), if m % 4 == 2 { 2 } else { 1 }, "{m}");
+            let mut p: Vec<Pt> = parts.into_iter().flatten().collect();
+            assert!(p.iter().all(|&q| (d(q, (0, 0)) - 1600.0).abs() <= 2.0));
+            assert_eq!(p[0], (0, -1600));
+            p.sort_unstable();
+            p.dedup();
+            assert_eq!(p.len() as i32, m);
+        }
+    }
+
+    /// The next star stands in the pentagon that the last one leaves.
+    #[test]
+    fn stars_in_stars_touch() {
+        let v = Figure::Pentagram.build(2, (0, 0), 3000);
+        let (outer, inner) = (&v.shapes[2], &v.shapes[3]);
+        for &p in inner {
+            // On a line of the outer star: the area of the triangle is next to nothing.
+            let on = (0..5).any(|i| {
+                let (a, b) = (outer[i], outer[(i + 1) % 5]);
+                let area = ((b.0 - a.0) as f64 * (p.1 - a.1) as f64 - (b.1 - a.1) as f64 * (p.0 - a.0) as f64).abs();
+                area / d(a, b) < 12.0
+            });
+            assert!(on, "{p:?} is not on a line of the star");
+        }
+    }
+
+    #[test]
+    fn sri_yantra_has_four_triangles_up_and_five_down_inside_the_circle() {
+        let v = Figure::SriYantra.build(3, (0, 0), 1600);
+        let t = &v.shapes[1..10];
+        let up = t.iter().filter(|t| t[2].1 < t[0].1).count();
+        assert_eq!(up, 4);
+        assert!(t.iter().flatten().all(|&p| d(p, (0, 0)) <= 1603.0));
+        // Two triangles touch the circle with all three corners.
+        assert_eq!(t.iter().filter(|t| t.iter().all(|&p| (d(p, (0, 0)) - 1600.0).abs() <= 3.0)).count(), 2);
+        assert_eq!(v.shapes.len(), 1 + 9 + 1 + 8 + 1 + 16 + 1 + 1);
+    }
+
+    #[test]
+    fn spiral_goes_on_without_a_gap_and_is_upright() {
+        for n in 4..=12 {
+            let v = Figure::GoldenSpiral.build(n, (0, 0), 3200);
+            let b = v.bounds();
+            assert!(b.3 - b.1 > b.2 - b.0, "{n}");
+            let arcs: Vec<Vec<Pt>> = v.strokes.iter().filter(|s| matches!(s, Stroke::Arc(..))).map(Stroke::points).collect();
+            assert_eq!(arcs.len(), n as usize);
+            for w in arcs.windows(2) {
+                assert!(d(*w[0].last().unwrap(), w[1][0]) <= 3.0, "{n}: a gap");
+            }
+        }
+    }
+
+    #[test]
+    fn every_one_has_a_name_and_a_note() {
+        for (f, n) in every() {
+            assert!((4..=24).contains(&f.name(n).len()), "{}", f.name(n));
+            assert!((30..=125).contains(&f.note(n).len()), "{} {}", f.note(n), f.note(n).len());
+        }
+    }
 }

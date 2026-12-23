@@ -1,12 +1,13 @@
 //! Sacred geometry constructions with no Xous dependencies.
 //!
-//! * [`figures`]: the ten figures as lines and circles in pixel coordinates.
+//! * [`figures`]: the ten figures as strokes, and the shapes that ink fills.
 //! * [`spiral`]: the Fibonacci square tiling and its quarter-circle arcs.
-//! * [`model`]: selector / viewer state machine driven by decoded keys.
+//! * [`tools`]: compass, ruler and pencil.
+//! * [`raster`]: the one-bit picture.
+//! * [`model`]: drawing step by step, and the keys.
 
 pub mod figures;
 pub mod model;
+pub mod raster;
 pub mod spiral;
-
-pub use figures::{Figure, Prim};
-pub use model::{Model, Outcome, Screen};
+pub mod tools;
