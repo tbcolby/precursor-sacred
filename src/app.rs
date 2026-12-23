@@ -5,6 +5,7 @@ use gam::menu::{PixelColor, Point};
 use gam::GlyphStyle;
 use precursor_appkit::keys::Key;
 use precursor_appkit::screen::{Screen, MARGIN};
+use sacred_core::calm::Calm;
 use sacred_core::figures::ALL;
 use sacred_core::model::{Model, Outcome};
 use sacred_core::raster::Raster;
@@ -25,6 +26,10 @@ pub struct App {
     /// The picture as it is on the screen, and how many rows of it.
     shown: Raster,
     shown_rows: isize,
+    clock: ticktimer_server::Ticktimer,
+    calm: Calm,
+    /// A picture waits because showing it now would flash.
+    waiting: bool,
     /// The figure the words speak of, and whether it was being drawn.
     told: (usize, bool),
 }
@@ -34,13 +39,23 @@ impl App {
         let size = screen.size();
         let model = Model::new(size.x as i32, size.y as i32, (size.y - WORDS) as i32);
         let picture = Raster::new(size.x as usize, size.y as usize);
-        Self { screen, model, picture, shown: Raster::default(), shown_rows: 0, told: (0, false) }
+        Self {
+            screen,
+            model,
+            picture,
+            shown: Raster::default(),
+            shown_rows: 0,
+            clock: ticktimer_server::Ticktimer::new().unwrap(),
+            calm: Calm::default(),
+            waiting: false,
+            told: (0, false),
+        }
     }
 
     pub fn screen(&self) -> &Screen { &self.screen }
 
     /// The pump runs only while something moves.
-    pub fn animating(&self) -> bool { self.model.animating() }
+    pub fn animating(&self) -> bool { self.waiting || self.model.animating() }
 
     pub fn on_key(&mut self, key: Key) -> Action {
         match self.model.on_key(key) {
@@ -55,11 +70,23 @@ impl App {
     }
 
     pub fn on_tick(&mut self) {
-        self.model.tick();
+        if self.model.animating() {
+            self.model.tick();
+        }
         if self.rows() == self.shown_rows && self.told_now() == self.told {
             self.draw_changes();
         } else {
             self.draw();
+        }
+    }
+
+    /// Work out the picture. If it would make the screen flash, the last one stays for now.
+    fn render(&mut self) {
+        self.model.render(&mut self.picture);
+        let first = self.shown.width() != self.picture.width();
+        self.waiting = !self.calm.allow(&self.picture, self.clock.elapsed_ms()) && !first;
+        if self.waiting {
+            self.picture.clone_from(&self.shown);
         }
     }
 
@@ -75,7 +102,7 @@ impl App {
 
     pub fn draw(&mut self) {
         self.screen.clear();
-        self.model.render(&mut self.picture);
+        self.render();
         let rows = self.rows();
         for y in 0..(rows as usize).min(self.picture.height()) {
             self.screen.fill_rects(self.picture.runs(y).map(Self::run(y)), PixelColor::Dark);
@@ -91,7 +118,7 @@ impl App {
 
     /// Only what is different from the last frame.
     fn draw_changes(&mut self) {
-        self.model.render(&mut self.picture);
+        self.render();
         for y in 0..(self.shown_rows as usize).min(self.picture.height()) {
             for (dark, ink) in [(false, PixelColor::Light), (true, PixelColor::Dark)] {
                 self.screen.fill_rects(self.picture.new_runs(&self.shown, y, dark).map(Self::run(y)), ink);

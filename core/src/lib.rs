@@ -6,6 +6,7 @@
 //! * [`raster`]: the one-bit picture.
 //! * [`model`]: drawing step by step, and the keys.
 
+pub mod calm;
 pub mod figures;
 pub mod model;
 pub mod raster;
