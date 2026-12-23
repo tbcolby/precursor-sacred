@@ -62,7 +62,21 @@ impl Model {
 
     pub fn radius(&self) -> i32 { self.radius.unwrap_or_else(|| self.default_radius()) }
 
-    pub fn title(&self) -> String { format!("{} r={}", self.figure().label(), self.radius()) }
+    /// The figure's name, and its size once it has been changed.
+    pub fn title(&self) -> String {
+        match self.radius {
+            Some(r) if r != self.default_radius() => {
+                format!("{} · {}%", self.figure().label(), r * 100 / self.default_radius())
+            }
+            _ => self.figure().label().to_string(),
+        }
+    }
+
+    /// The highlighted figure at the size that fits a `w` x `h` box, centred in it.
+    pub fn preview(&self, w: i32, h: i32) -> Vec<Prim> {
+        let f = self.figure();
+        f.build((w / 2, h / 2), f.fit_radius(w, h))
+    }
 
     fn select(&mut self, delta: isize) {
         self.list.step_wrapping(delta, ALL.len(), self.visible);
@@ -80,8 +94,8 @@ impl Model {
     pub fn on_key(&mut self, key: Key) -> Outcome {
         match self.screen {
             Screen::Selector => match key {
-                Key::Up => self.list.step(-1, ALL.len(), self.visible),
-                Key::Down => self.list.step(1, ALL.len(), self.visible),
+                Key::Up => self.list.step_wrapping(-1, ALL.len(), self.visible),
+                Key::Down => self.list.step_wrapping(1, ALL.len(), self.visible),
                 Key::Enter => {
                     self.radius = None;
                     self.screen = Screen::Viewing;
@@ -149,6 +163,7 @@ mod tests {
         assert_eq!(m.radius(), MIN_RADIUS);
         m.on_key(Key::Right);
         assert_eq!(m.figure(), Figure::FlowerOfLife);
+        assert!(!m.title().contains('%'), "no size shown until it is changed");
         assert_eq!(m.radius(), m.default_radius(), "a new figure starts at its own default size");
         m.on_key(Key::Left);
         m.on_key(Key::Left);
